@@ -63,7 +63,9 @@ class Isolated(unittest.TestCase):
                   "TEMPLATE_FILE": self.tmp / "template.txt", "TEMPLATE_HTML": self.tmp / "template.html",
                   "CONFIG_FILE": self.tmp / "config.ini", "ATTACH_DIR": self.tmp / "attachments",
                   "BACKUP_DIR": self.tmp / "backups", "SAVED_DIR": self.tmp / "saved_templates",
-                  "AUDIT_FILE": self.tmp / "audit_log.csv"},
+                  "AUDIT_FILE": self.tmp / "audit_log.csv", "ROOT_DIR": self.tmp,
+                  "SECURITY_FILE": self.tmp / "config.ini", "PROFILES_FILE": self.tmp / "profiles.json",
+                  "PROFILE_DIR": self.tmp / "profiles", "ACTIVE": {"id": "profile-1"}},
         }
         for module, attrs in patches.items():
             for name, value in attrs.items():

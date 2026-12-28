@@ -43,6 +43,34 @@ class DashboardTests(Isolated):
             return r.status, payload, hdrs
         return r.status, json.loads(payload or b"{}"), hdrs
 
+    def test_profiles_keep_separate_data(self):
+        from unittest import mock
+        for name in ("BASE_DIR", "LOG_FILE", "ATTACH_DIR", "CAMPAIGN_DIR"):
+            p = mock.patch.object(sm, name, getattr(sm, name))
+            p.start()
+            self.addCleanup(p.stop)
+        self.request("POST", "/api/template", {"subject": "One", "body": "b1"})
+        self.request("POST", "/api/recipients", {"columns": ["email"], "rows": [{"email": "a@example.org"}]})
+        status, st, _ = self.request("POST", "/api/profile-switch", {"id": "profile-2"})
+        self.assertEqual(status, 200)
+        self.assertEqual(st["active"], "profile-2")
+        self.assertTrue((self.tmp / "profiles" / "profile-2" / "config.ini").exists())
+        _, state, _ = self.request("GET", "/api/state")
+        self.assertEqual((state["subject"], state["rows"]), ("", []))
+        self.request("POST", "/api/template", {"subject": "Two", "body": "b2"})
+        self.request("POST", "/api/profile-switch", {"id": "profile-1"})
+        _, state, _ = self.request("GET", "/api/state")
+        self.assertEqual(state["subject"], "One")
+        self.assertEqual(len(state["rows"]), 1)
+        summary = {p["id"]: p for p in state["profiles"]["profiles"]}
+        self.assertEqual(summary["profile-2"]["subject"], "Two")
+        self.assertEqual(summary["profile-1"]["recipients"], 1)
+        self.assertEqual(json.loads((self.tmp / "profiles.json").read_text())["active"], "profile-1")
+        status, st, _ = self.request("POST", "/api/profile-update", {"id": "profile-2", "name": "Clients", "color": "rose"})
+        self.assertEqual(st["profiles"][1]["name"], "Clients")
+        self.assertEqual(self.request("POST", "/api/profile-switch", {"id": "../x"})[0], 400)
+        self.assertEqual(self.request("POST", "/api/profile-update", {"id": "profile-1", "name": ""})[0], 400)
+
     def test_security_headers_and_host_check(self):
         status, _, headers = self.request("GET", "/api/state")
         self.assertEqual(status, 200)

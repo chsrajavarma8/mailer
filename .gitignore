@@ -9,6 +9,8 @@ backups/
 campaigns/
 saved_templates/
 attachments/*
+profiles/
+profiles.json
 !attachments/.gitkeep
 
 __pycache__/

@@ -41,6 +41,18 @@ SAVED_DIR = BASE_DIR / "saved_templates"
 AUDIT_FILE = BASE_DIR / "audit_log.csv"
 UI_FILE = RES_DIR / "ui" / "index.html"
 
+# Profiles: each one has its own recipients, message, mail account, history, campaigns, attachments,
+# saved templates and backups. Profile 1 lives in the main folder (so existing data stays where it is);
+# the others live in profiles/<id>/. The dashboard lock and the audit log are shared.
+ROOT_DIR = BASE_DIR
+SECURITY_FILE = ROOT_DIR / "config.ini"
+PROFILES_FILE = ROOT_DIR / "profiles.json"
+PROFILE_DIR = ROOT_DIR / "profiles"
+DEFAULT_PROFILES = [{"id": "profile-1", "name": "Profile 1", "color": "indigo"},
+                    {"id": "profile-2", "name": "Profile 2", "color": "teal"}]
+PROFILE_COLORS = ("indigo", "teal", "rose", "amber", "violet", "sky")
+ACTIVE = {"id": "profile-1"}
+
 MAX_JSON = 5 * 1024 * 1024
 MAX_UPLOAD = 25 * 1024 * 1024
 MAX_CSV = 10 * 1024 * 1024
@@ -310,7 +322,8 @@ def verify_password(pw, stored):
 
 
 def security_settings():
-    ini = read_ini()
+    ini = configparser.ConfigParser(interpolation=None)
+    ini.read(SECURITY_FILE, encoding="utf-8")
     try:
         minutes = int(ini.get("security", "session_minutes", fallback="30"))
     except ValueError:
@@ -343,6 +356,110 @@ def read_audit(limit=200):
         return []
     with open(AUDIT_FILE, newline="", encoding="utf-8") as f:
         return list(csv.DictReader(f))[-limit:][::-1]
+
+
+def profile_dir(pid):
+    return ROOT_DIR if pid == DEFAULT_PROFILES[0]["id"] else PROFILE_DIR / pid
+
+
+def load_profiles():
+    data = {}
+    if PROFILES_FILE.exists():
+        try:
+            data = json.loads(PROFILES_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+    saved = {p.get("id"): p for p in data.get("profiles", []) if isinstance(p, dict)}
+    profiles = []
+    for d in DEFAULT_PROFILES:
+        p = saved.get(d["id"], {})
+        name = str(p.get("name") or d["name"]).strip()[:40] or d["name"]
+        color = p.get("color") if p.get("color") in PROFILE_COLORS else d["color"]
+        profiles.append({"id": d["id"], "name": name, "color": color})
+    active = data.get("active")
+    if active not in {p["id"] for p in profiles}:
+        active = profiles[0]["id"]
+    return {"active": active, "profiles": profiles}
+
+
+def save_profiles(data):
+    tmp = PROFILES_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    os.replace(tmp, PROFILES_FILE)
+
+
+def prepare_profile(pid):
+    """Create a profile's folder and settings file the first time it is used."""
+    d = profile_dir(pid)
+    (d / "attachments").mkdir(parents=True, exist_ok=True)
+    cfg = d / "config.ini"
+    if not cfg.exists():
+        example = RES_DIR / "config.example.ini"
+        cfg.write_text(example.read_text(encoding="utf-8") if example.exists() else
+                       "[smtp]\nhost = smtp.gmail.com\nport = 587\nusername =\npassword =\n\n"
+                       "[sender]\nfrom_name =\nfrom_email =\nreply_to =\n\n[options]\ndelay_seconds = 2\n",
+                       encoding="utf-8")
+    return d
+
+
+def activate_profile(pid):
+    """Point every data path in app and send_mails at this profile's folder."""
+    global BASE_DIR, CSV_FILE, TEMPLATE_FILE, TEMPLATE_HTML, CONFIG_FILE, ATTACH_DIR, BACKUP_DIR, SAVED_DIR, DATA_FILES
+    d = prepare_profile(pid)
+    BASE_DIR = d
+    CSV_FILE, TEMPLATE_FILE, TEMPLATE_HTML = d / "recipients.csv", d / "template.txt", d / "template.html"
+    CONFIG_FILE, ATTACH_DIR = d / "config.ini", d / "attachments"
+    BACKUP_DIR, SAVED_DIR = d / "backups", d / "saved_templates"
+    sm.BASE_DIR, sm.LOG_FILE, sm.ATTACH_DIR, sm.CAMPAIGN_DIR = d, d / "sent_log.csv", d / "attachments", d / "campaigns"
+    DATA_FILES = {"recipients": CSV_FILE, "template": TEMPLATE_FILE, "template_html": TEMPLATE_HTML,
+                  "history": sm.LOG_FILE}
+    ACTIVE["id"] = pid
+
+
+def profile_summary(p):
+    """Small overview of a profile, read straight from its files (works for inactive profiles too)."""
+    d = profile_dir(p["id"])
+    out = dict(p, active=p["id"] == ACTIVE["id"], recipients=0, sent=0, campaigns=0, from_email="", subject="",
+               from_name="", host="", mail_ready=False, last_campaign=None)
+    try:
+        if (d / "recipients.csv").exists():
+            _, rows, _ = sm.parse_recipients(sm.read_text(d / "recipients.csv"))
+            out["recipients"] = len(rows)
+    except (ValueError, OSError):
+        pass
+    try:
+        if (d / "sent_log.csv").exists():
+            with open(d / "sent_log.csv", newline="", encoding="utf-8") as f:
+                out["sent"] = len({r.get("email", "").lower() for r in csv.DictReader(f) if r.get("status") == "SENT"})
+        if (d / "campaigns" / "index.csv").exists():
+            with open(d / "campaigns" / "index.csv", newline="", encoding="utf-8") as f:
+                runs = list(csv.DictReader(f))
+            out["campaigns"] = len(runs)
+            if runs:
+                last = max(runs, key=lambda r: r.get("started", ""))
+                out["last_campaign"] = {k: last.get(k, "") for k in ("started", "status", "sent", "subject")}
+                if last.get("status") == "running" and not sm.pid_alive(last.get("pid")):
+                    out["last_campaign"]["status"] = "interrupted"
+        ini = configparser.ConfigParser(interpolation=None)
+        ini.read(d / "config.ini", encoding="utf-8")
+        out["from_email"] = ini.get("sender", "from_email", fallback="")
+        out["from_name"] = ini.get("sender", "from_name", fallback="")
+        out["host"] = ini.get("smtp", "host", fallback="")
+        # Only whether a password exists is reported, never the password itself.
+        has_pw = bool(os.environ.get("MAIL_PASSWORD") or ini.get("smtp", "password", fallback="").strip())
+        out["mail_ready"] = has_pw and bool(out["from_email"]) and "example.com" not in out["from_email"]
+        if (d / "template.txt").exists():
+            first = sm.read_text(d / "template.txt").partition("\n")[0]
+            if first.lower().startswith("subject:"):
+                out["subject"] = first.split(":", 1)[1].strip()
+    except (OSError, configparser.Error, csv.Error):
+        pass
+    return out
+
+
+def profiles_state():
+    data = load_profiles()
+    return {"active": ACTIVE["id"], "profiles": [profile_summary(p) for p in data["profiles"]]}
 
 
 class Sessions:
@@ -410,7 +527,8 @@ class SendJob:
     def __init__(self):
         self.lock = threading.Lock()
         self.state = {"running": False, "events": [], "total": 0, "sent": 0, "failed": 0, "skipped": 0,
-                      "error": None, "finished": False, "resend": False, "campaign": None}
+                      "error": None, "finished": False, "resend": False, "campaign": None,
+                      "profile": None}
         self.stop_flag = threading.Event()
 
     def snapshot(self, since=0):
@@ -438,7 +556,7 @@ class SendJob:
                 campaign = sm.new_campaign(subject, body, html_body, columns or ["email"], rows, "dashboard")
             self.state = {"running": True, "events": [], "total": len(rows), "sent": 0, "failed": 0,
                           "skipped": 0, "error": None, "finished": False, "resend": bool(resend),
-                          "campaign": campaign}
+                          "campaign": campaign, "profile": ACTIVE["id"]}
         self.stop_flag.clear()
         threading.Thread(target=self._run, args=(cfg, rows, subject, body, html_body, columns, resend, campaign),
                          daemon=True).start()
@@ -595,6 +713,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"templates": list_saved_templates()})
             if url.path == "/api/security":
                 return self._send(200, self.security_state())
+            if url.path == "/api/profiles":
+                return self._send(200, profiles_state())
             if url.path == "/api/about":
                 return self._send(200, self.about())
             if url.path.startswith("/attachments/"):
@@ -682,6 +802,7 @@ class Handler(BaseHTTPRequestHandler):
             "config": config, "config_error": config_error,
             "attachments": list_attachments(), "log": read_log(),
             "sent": sorted(sm.already_sent()), "job": job.snapshot(),
+            "profiles": profiles_state(),
         }
 
     def security_state(self):
@@ -708,6 +829,7 @@ class Handler(BaseHTTPRequestHandler):
             "url": f"http://127.0.0.1:{self.server.server_address[1]}/",
             "started": STARTED.isoformat(timespec="seconds"),
             "folder": str(BASE_DIR),
+            "profile": next((p["name"] for p in load_profiles()["profiles"] if p["id"] == ACTIVE["id"]), ""),
             "files": [info(p) for p in (CSV_FILE, TEMPLATE_FILE, TEMPLATE_HTML, CONFIG_FILE, sm.LOG_FILE,
                                         AUDIT_FILE, sm.CAMPAIGN_DIR / "index.csv")],
             "counts": {"recipients": len(rows), "columns": len(columns), "log": len(read_log()),
@@ -956,6 +1078,37 @@ class Handler(BaseHTTPRequestHandler):
         shutil.rmtree(p)
         audit("backup_deleted", p.name)
 
+    def post_profile_switch(self, url):
+        pid = str(self._json().get("id", ""))
+        data = load_profiles()
+        if pid not in {p["id"] for p in data["profiles"]}:
+            raise UserError("Unknown profile.")
+        if job.snapshot()["running"]:
+            raise UserError("Wait for the current send to finish before switching profile.")
+        if pid != ACTIVE["id"]:
+            activate_profile(pid)
+            data["active"] = pid
+            save_profiles(data)
+            audit("profile_switched", next(p["name"] for p in data["profiles"] if p["id"] == pid))
+        return profiles_state()
+
+    def post_profile_update(self, url):
+        d = self._json()
+        data = load_profiles()
+        p = next((p for p in data["profiles"] if p["id"] == d.get("id")), None)
+        if not p:
+            raise UserError("Unknown profile.")
+        name = re.sub(r"[\x00-\x1f]", "", str(d.get("name", p["name"]))).strip()
+        if not name or len(name) > 40:
+            raise UserError("Use a profile name of 1 to 40 characters.")
+        if d.get("color") is not None and d.get("color") not in PROFILE_COLORS:
+            raise UserError("Unknown colour.")
+        old = p["name"]
+        p["name"], p["color"] = name, d.get("color") or p["color"]
+        save_profiles(data)
+        audit("profile_updated", f"{old} -> {name}" if old != name else name)
+        return profiles_state()
+
     def post_security(self, url):
         d = self._json()
         action = d.get("action")
@@ -972,11 +1125,11 @@ class Handler(BaseHTTPRequestHandler):
                 new = d.get("new", "")
                 if len(new) < MIN_LOCK_PASSWORD:
                     raise UserError(f"Use at least {MIN_LOCK_PASSWORD} characters.")
-                update_ini(CONFIG_FILE, {"security": {"dashboard_password": hash_password(new)}})
+                update_ini(SECURITY_FILE, {"security": {"dashboard_password": hash_password(new)}})
                 sessions.drop_others(self._sid())
                 audit("lock_password_set", "other sessions signed out")
             else:
-                update_ini(CONFIG_FILE, {"security": {"dashboard_password": ""}})
+                update_ini(SECURITY_FILE, {"security": {"dashboard_password": ""}})
                 audit("lock_password_removed")
         elif action == "session_minutes":
             try:
@@ -985,7 +1138,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise UserError("Enter a number of minutes.")
             if not 5 <= minutes <= 1440:
                 raise UserError("Choose between 5 and 1440 minutes.")
-            update_ini(CONFIG_FILE, {"security": {"session_minutes": minutes}})
+            update_ini(SECURITY_FILE, {"security": {"session_minutes": minutes}})
             audit("session_timeout_changed", f"{minutes} min")
         elif action == "encrypt_smtp":
             raw = read_ini().get("smtp", "password", fallback="").strip()
@@ -1011,6 +1164,8 @@ def main():
         shutil.copy(example, CONFIG_FILE)
         print("Created config.ini from config.example.ini. Fill it in under Settings.")
 
+    activate_profile(load_profiles()["active"])
+
     url = f"http://127.0.0.1:{args.port}/"
     try:
         server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
@@ -1023,7 +1178,7 @@ def main():
     print(f"{APP_NAME} {VERSION} running at {url}  (Ctrl+C to stop)")
     if smtp_password_storage() == "plaintext" and secure_store.available():
         print("Tip: your SMTP password is stored as plain text. Encrypt it in Settings > Security.")
-    audit("server_started", url)
+    audit("server_started", f"{url} (profile: {next(p['name'] for p in load_profiles()['profiles'] if p['id'] == ACTIVE['id'])})")
     if not args.no_browser:
         threading.Timer(0.5, webbrowser.open, args=(url,)).start()
     try:

@@ -31,6 +31,13 @@ Also available as a command-line tool and a single Windows `.exe`. All three sha
 
 The **Guide** tab in the dashboard has the full manual, the technology overview and troubleshooting.
 
+## Profiles
+The dashboard has two profiles (switcher in the top bar, cards under **Settings**). Each profile keeps its own
+recipient list, message, mail account and limits, send history, campaigns, attachments, saved templates and backups.
+Everything is saved to disk before switching. Profile 1 uses the main folder; Profile 2 lives in `profiles/profile-2/`.
+Names, colours and the active profile are stored in `profiles.json`. The dashboard password, session timeout and
+`audit_log.csv` are shared. Switching is blocked while a send is running. The command line always uses Profile 1.
+
 ## Dashboard
 | Tab | What it does |
 |---|---|
